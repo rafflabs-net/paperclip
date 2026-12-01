@@ -1,0 +1,233 @@
+# rafflabs: public scans of an upstream release merge. Produces artifact gates-<tag> (gates.json),
+# which the private review consumes, and a summary comment on the sync PR.
+#
+# Job isolation:
+#   build — runs upstream code (install scripts, build). No secrets, read-only token.
+#   scan  — static analysis only; never installs or runs upstream code. Holds SNYK_TOKEN.
+#   report — writes the PR comment. Runs only our scripts.
+name: rafflabs-scan
+
+on:
+  workflow_call:
+    inputs:
+      ref: { type: string, required: true }
+      tag: { type: string, required: true }
+      previous_tag: { type: string, required: true }
+      published_at: { type: string, required: true }
+      pr: { type: string, required: false, default: "" }
+    secrets:
+      SNYK_TOKEN: { required: false }
+  workflow_dispatch:
+    inputs:
+      ref: { description: "Commit SHA of the sync branch head", type: string, required: true }
+      tag: { description: "Upstream tag being merged", type: string, required: true }
+      previous_tag: { description: "Previously merged upstream tag", type: string, required: true }
+      published_at: { description: "Release published_at (ISO)", type: string, required: true }
+      pr: { description: "Sync PR number (optional)", type: string, required: false }
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_URL: https://github.com/paperclipai/paperclip.git
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install (frozen lockfile) and build
+        id: build
+        continue-on-error: true
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Record result
+        if: always()
+        run: |
+          mkdir -p checks
+          if [ "${{ steps.build.outcome }}" = success ]; then s=pass; m="install + build ok"; else s=fail; m="install or build failed"; fi
+          echo "{\"status\": \"$s\", \"summary\": \"$m\"}" > checks/build.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "check-build-${{ inputs.tag }}", path: checks/, retention-days: 30 }
+
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch release commits (private refs, no tags)
+        run: |
+          git fetch --no-tags -q "$UPSTREAM_URL" \
+            "+refs/tags/${{ inputs.tag }}:refs/rafflabs/upstream/new" \
+            "+refs/tags/${{ inputs.previous_tag }}:refs/rafflabs/upstream/prev"
+          mkdir -p checks
+          echo "PREV_SHA=$(git rev-parse 'refs/rafflabs/upstream/prev^{commit}')" >> "$GITHUB_ENV"
+          echo "NEW_SHA=$(git rev-parse 'refs/rafflabs/upstream/new^{commit}')" >> "$GITHUB_ENV"
+
+      - name: Agent surface (risky changes in the upstream diff)
+        continue-on-error: true
+        run: |
+          python3 .rafflabs/ci/agent_surface.py "$PREV_SHA" "$NEW_SHA" > checks/agent_surface.raw.json
+          python3 - <<'EOF'
+          import json
+          d = json.load(open("checks/agent_surface.raw.json"))
+          hi = sum(f["severity"] == "high" for f in d["flags"]); md = sum(f["severity"] == "medium" for f in d["flags"])
+          d["summary"] = f"{hi} high, {md} medium flags; {d['counts'].get('files_changed', 0)} files changed, {d['counts'].get('agent_files_changed', 0)} agent-instruction files"
+          json.dump(d, open("checks/agent_surface.json", "w"), indent=2)
+          EOF
+          rm checks/agent_surface.raw.json
+
+      - name: Known vulnerabilities (OSV, new vs previous release)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo google/osv-scanner --pattern 'osv-scanner_linux_amd64' -O osv-scanner
+          chmod +x osv-scanner
+          mkdir -p /tmp/prev && git show "$PREV_SHA:pnpm-lock.yaml" > /tmp/prev/pnpm-lock.yaml
+          ./osv-scanner scan source -L pnpm-lock.yaml --format json > /tmp/osv-new.json || true
+          ./osv-scanner scan source -L /tmp/prev/pnpm-lock.yaml --format json > /tmp/osv-prev.json || true
+          python3 - <<'EOF'
+          import json
+          def groups(p):
+              out = {}
+              try: d = json.load(open(p))
+              except Exception: return None
+              for r in d.get("results", []):
+                  for pkg in r.get("packages", []):
+                      for g in pkg.get("groups", []):
+                          try: sev = float(g.get("max_severity") or 0)
+                          except ValueError: sev = 0
+                          out[tuple(sorted(g["ids"]))] = sev
+              return out
+          new, prev = groups("/tmp/osv-new.json"), groups("/tmp/osv-prev.json")
+          if new is None:
+              res = {"status": "fail", "summary": "osv-scanner produced no output"}
+          else:
+              added = {k: v for k, v in new.items() if k not in (prev or {})}
+              crit = sum(v >= 9 for v in added.values()); high = sum(7 <= v < 9 for v in added.values())
+              res = {"status": "warn" if crit or high else "pass", "new_critical": crit, "new_high": high,
+                     "total": len(new), "new_total": len(added),
+                     "new_ids": [" / ".join(k) for k in added][:50],
+                     "summary": f"{len(new)} known vulns total, {len(added)} new ({crit} critical, {high} high)"}
+          json.dump(res, open("checks/osv.json", "w"), indent=2)
+          EOF
+
+      - name: Snyk (lockfile only, never executes package managers)
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          if [ -z "$SNYK_TOKEN" ]; then echo '{"status": "skipped", "summary": "no SNYK_TOKEN"}' > checks/snyk.json; exit 0; fi
+          npx -y snyk@latest test --file=pnpm-lock.yaml --json-file-output=/tmp/snyk.json > /dev/null || true
+          python3 - <<'EOF'
+          import json
+          try:
+              d = json.load(open("/tmp/snyk.json"))
+              v = {x["id"]: x.get("severity") for x in d.get("vulnerabilities", [])}
+              c = sum(s == "critical" for s in v.values()); h = sum(s == "high" for s in v.values())
+              res = {"status": "warn" if c or h else "pass", "critical": c, "high": h, "total": len(v),
+                     "summary": f"{len(v)} issues ({c} critical, {h} high) — totals, see OSV for new-vs-previous"}
+          except Exception as e:
+              res = {"status": "fail", "summary": f"snyk failed: {e}"}
+          json.dump(res, open("checks/snyk.json", "w"), indent=2)
+          EOF
+
+      - name: Secrets in the new commits (TruffleHog)
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/repo" trufflesecurity/trufflehog:latest \
+            git file:///repo --since-commit "$PREV_SHA" --branch "$NEW_SHA" --json --no-update > /tmp/th.json 2>/dev/null || true
+          python3 - <<'EOF'
+          import json
+          ver = unv = 0; dets = set()
+          for line in open("/tmp/th.json"):
+              try: r = json.loads(line)
+              except Exception: continue
+              if "DetectorName" not in r: continue
+              dets.add(r["DetectorName"])
+              if r.get("Verified"): ver += 1
+              else: unv += 1
+          st = "fail" if ver else ("warn" if unv else "pass")
+          json.dump({"status": st, "verified": ver, "unverified": unv, "detectors": sorted(dets),
+                     "summary": f"{ver} verified, {unv} unverified secrets in new commits"},
+                    open("checks/secrets.json", "w"), indent=2)
+          EOF
+
+      - name: SAST (Semgrep CE, findings new since previous release)
+        continue-on-error: true
+        run: |
+          python3 -m pip install --quiet --user semgrep
+          ~/.local/bin/semgrep scan --config p/default --metrics off --baseline-commit "$PREV_SHA" \
+            --json --output /tmp/semgrep.json --timeout 30 . || true
+          python3 - <<'EOF'
+          import json
+          try:
+              r = json.load(open("/tmp/semgrep.json")).get("results", [])
+              e = sum(x["extra"]["severity"] == "ERROR" for x in r); w = sum(x["extra"]["severity"] == "WARNING" for x in r)
+              res = {"status": "warn" if e else "pass", "new_errors": e, "new_warnings": w,
+                     "top": [f"{x['check_id']} {x['path']}:{x['start']['line']}" for x in r if x["extra"]["severity"] == "ERROR"][:30],
+                     "summary": f"{e} new errors, {w} new warnings"}
+          except Exception as ex:
+              res = {"status": "fail", "summary": f"semgrep failed: {ex}"}
+          json.dump(res, open("checks/semgrep.json", "w"), indent=2)
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "check-scan-${{ inputs.tag }}", path: checks/, retention-days: 30 }
+
+  report:
+    needs: [build, scan]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: .rafflabs
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "check-*-${{ inputs.tag }}"
+          path: checks
+      - name: Build gates.json and summary
+        env:
+          TAG: ${{ inputs.tag }}
+          PREVIOUS_TAG: ${{ inputs.previous_tag }}
+          COMMIT: ${{ inputs.ref }}
+          PUBLISHED_AT: ${{ inputs.published_at }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p out
+          python3 .rafflabs/ci/summarize.py checks out/gates.json > out/summary.md
+          cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: { name: "gates-${{ inputs.tag }}", path: out/gates.json, retention-days: 30 }
+      - name: Comment on PR
+        if: inputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr comment "${{ inputs.pr }}" --repo "$GITHUB_REPOSITORY" --body-file out/summary.md
+          gh label create scans-done --repo "$GITHUB_REPOSITORY" --color 0e8a16 2>/dev/null || true
+          gh pr edit "${{ inputs.pr }}" --repo "$GITHUB_REPOSITORY" --add-label scans-done

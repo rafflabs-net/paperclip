@@ -1,0 +1,70 @@
+# rafflabs: merge the latest official upstream release into sync/<tag>, scan it, open a PR to master.
+# The private pipeline (rafflabs-net/paperclip-private) reviews the PR and decides the merge.
+#
+# Repo settings this needs:
+#   - Actions → General → Workflow permissions: "Read and write" + "Allow GitHub Actions to create
+#     and approve pull requests"
+#   - Actions → General → "Require approval for all external contributors" (fork PRs)
+#   - Secret SNYK_TOKEN (optional; Snyk is skipped without it)
+name: rafflabs-sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag (blank = latest stable)"
+        required: false
+        type: string
+  # Enable for automatic syncing:
+  # schedule:
+  #   - cron: "17 6 * * *"
+
+concurrency:
+  group: rafflabs-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      skip: ${{ steps.sync.outputs.skip }}
+      tag: ${{ steps.sync.outputs.tag }}
+      previous_tag: ${{ steps.sync.outputs.previous_tag }}
+      published_at: ${{ steps.sync.outputs.published_at }}
+      sha: ${{ steps.sync.outputs.sha }}
+      pr: ${{ steps.sync.outputs.pr }}
+    steps:
+      # Only our own code runs in this job (git merge executes nothing from upstream).
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: bash .rafflabs/ci/sync.sh
+
+  scan:
+    needs: sync
+    if: needs.sync.outputs.skip != 'true'
+    uses: ./.github/workflows/rafflabs-scan.yml
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    with:
+      ref: ${{ needs.sync.outputs.sha }}
+      tag: ${{ needs.sync.outputs.tag }}
+      previous_tag: ${{ needs.sync.outputs.previous_tag }}
+      published_at: ${{ needs.sync.outputs.published_at }}
+      pr: ${{ needs.sync.outputs.pr }}
+    secrets:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
