@@ -2,8 +2,8 @@
 # The private pipeline (rafflabs-net/paperclip-private) reviews the PR and decides the merge.
 #
 # Repo settings this needs:
-#   - Actions → General → Workflow permissions: "Read and write" + "Allow GitHub Actions to create
-#     and approve pull requests"
+#   - Actions → General → Workflow permissions: keep "Read repository contents" (jobs declare their
+#     own permissions) + tick "Allow GitHub Actions to create and approve pull requests"
 #   - Actions → General → "Require approval for all external contributors" (fork PRs)
 #   - Secret SNYK_TOKEN (optional; Snyk is skipped without it)
 name: rafflabs-sync
