@@ -36,18 +36,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
       - name: Install (frozen lockfile) and build
         id: build
         continue-on-error: true
         run: |
+          corepack enable
           pnpm install --frozen-lockfile
           pnpm build
       - name: Record result
@@ -56,7 +56,7 @@ jobs:
           mkdir -p checks
           if [ "${{ steps.build.outcome }}" = success ]; then s=pass; m="install + build ok"; else s=fail; m="install or build failed"; fi
           echo "{\"status\": \"$s\", \"summary\": \"$m\"}" > checks/build.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with: { name: "check-build-${{ inputs.tag }}", path: checks/, retention-days: 30 }
 
@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
@@ -187,7 +187,7 @@ jobs:
           json.dump(res, open("checks/semgrep.json", "w"), indent=2)
           EOF
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with: { name: "check-scan-${{ inputs.tag }}", path: checks/, retention-days: 30 }
 
@@ -201,12 +201,12 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
           sparse-checkout: .rafflabs
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: "check-*-${{ inputs.tag }}"
           path: checks
@@ -221,7 +221,7 @@ jobs:
           mkdir -p out
           python3 .rafflabs/ci/summarize.py checks out/gates.json > out/summary.md
           cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: "gates-${{ inputs.tag }}", path: out/gates.json, retention-days: 30 }
       - name: Comment on PR
         if: inputs.pr != ''

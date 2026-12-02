@@ -42,7 +42,7 @@ jobs:
       pr: ${{ steps.sync.outputs.pr }}
     steps:
       # Only our own code runs in this job (git merge executes nothing from upstream).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: master
           fetch-depth: 0
