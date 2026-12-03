@@ -118,7 +118,10 @@ git push -q origin "sync/$TAG"
 sync_sha=$(git rev-parse HEAD)
 out sha "$sync_sha"
 
-pr_url=$(gh pr create --base master --head "sync/$TAG" --title "Upstream $TAG" --body "Automated merge of upstream release [$TAG](https://github.com/$UPSTREAM_REPO/releases/tag/$TAG) (published $published_at).
+rafflabs_version="$TAG+r.1"
+pr_url=$(gh pr create --base master --head "sync/$TAG" --title "Paperclip $rafflabs_version" --body "RaffLabs release candidate: \`$rafflabs_version\`.
+
+Upstream release: [$TAG](https://github.com/$UPSTREAM_REPO/releases/tag/$TAG) (published $published_at).
 
 - Previous: \`$PREV\`
 - Upstream commit: \`$new_sha\`
