@@ -15,6 +15,10 @@ on:
         description: "Upstream release tag (blank = latest stable)"
         required: false
         type: string
+      candidate_only:
+        description: "Prepare a release candidate without updating the upstream branch"
+        type: boolean
+        default: false
   # Enable for automatic syncing:
   # schedule:
   #   - cron: "17 6 * * *"
@@ -50,6 +54,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          CANDIDATE_ONLY: ${{ inputs.candidate_only }}
         run: bash .rafflabs/ci/sync.sh
 
   scan:

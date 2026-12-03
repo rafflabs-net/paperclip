@@ -10,7 +10,7 @@
 #     before anything is pushed, so upstream workflows never run in this repo
 #   - `upstream` branch = pristine release commit (fast-forward only)
 #
-# Env: TAG (optional; default = latest stable release), GH_TOKEN, GITHUB_OUTPUT
+# Env: TAG (optional; default = latest stable), CANDIDATE_ONLY, GH_TOKEN, GITHUB_OUTPUT
 set -euo pipefail
 
 UPSTREAM_REPO=paperclipai/paperclip
@@ -22,6 +22,7 @@ git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
 TAG=${TAG:-}
+[ "${CANDIDATE_ONLY:-false}" != true ] || [ -n "$TAG" ] || die "Candidate-only runs require an explicit release tag"
 [ -n "$TAG" ] || TAG=$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name)
 [[ "$TAG" =~ ^v[0-9]{4}\.[0-9]+\.[0-9]+$ ]] || die "'$TAG' is not a stable release tag (vYYYY.MMDD.N)"
 
@@ -55,53 +56,77 @@ else
 fi
 [ "$api_sha" = "$new_sha" ] || die "tag $TAG: fetched $new_sha but API says $api_sha"
 
-# Pristine upstream branch, fast-forward only.
-git merge-base --is-ancestor "refs/rafflabs/upstream/$PREV" "$new_sha" \
-  || die "$TAG does not descend from $PREV; refusing to move 'upstream' (investigate manually)"
-git push -q origin "$new_sha:refs/heads/upstream"
+prev_ref="refs/rafflabs/upstream/$PREV"
+upstream_update="fast-forward"
+if [ "${CANDIDATE_ONLY:-false}" = true ]; then
+  upstream_update="skipped (candidate only)"
+  git diff --quiet "$prev_ref" origin/master -- . \
+    ':(top,exclude).rafflabs' ':(top,exclude).github/workflows' \
+    || die "master differs from $PREV outside fork CI; review those changes before replacing the release tree"
+else
+  git merge-base --is-ancestor "$prev_ref" "$new_sha" \
+    || die "$TAG does not descend from $PREV; refusing to move 'upstream' (consider an explicit candidate-only run)"
+  git push -q origin "$new_sha:refs/heads/upstream"
+fi
 
 # Merge into a sync branch based on master.
 git switch -q -c "sync/$TAG" origin/master
-git merge --no-ff --no-commit "refs/rafflabs/upstream/$TAG" >/dev/null 2>&1 || true
+if [ "${CANDIDATE_ONLY:-false}" = true ]; then
+  # Keep both parents while staging the official release tree with only our CI overlay.
+  git merge --no-ff --no-commit -s ours "$new_sha"
+  git rev-parse --verify -q MERGE_HEAD >/dev/null || die "release commit is already in master history"
+  git read-tree --reset "$new_sha"
+  git rm -qr -f --cached --ignore-unmatch -- .github/workflows .rafflabs
+  git restore --source=HEAD --staged -- .github/workflows .rafflabs
+else
+  git merge --no-ff --no-commit "$new_sha" >/dev/null 2>&1 || true
 
-# Upstream workflow edits conflict with our deletions: resolve by deleting.
-remaining=()
-while IFS= read -r f; do
-  [ -n "$f" ] || continue
-  if [[ "$f" == .github/workflows/* ]]; then git rm -q -f -- "$f"; else remaining+=("$f"); fi
-done < <(git diff --name-only --diff-filter=U)
-if [ "${#remaining[@]}" -gt 0 ]; then
-  git merge --abort || true
-  die "merge conflicts outside .github/workflows: ${remaining[*]}"
-fi
-
-# Strip every workflow that is not ours.
-stripped=0
-while IFS= read -r -d '' wf; do
-  if ! grep -qxF "$(basename "$wf")" .rafflabs/workflows.allow; then
-    git rm -q -f -- "$wf"; stripped=$((stripped+1))
+  # Upstream workflow edits conflict with our deletions: resolve by deleting.
+  remaining=()
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [[ "$f" == .github/workflows/* ]]; then git rm -q -f -- "$f"; else remaining+=("$f"); fi
+  done < <(git diff --name-only --diff-filter=U)
+  if [ "${#remaining[@]}" -gt 0 ]; then
+    git merge --abort || true
+    die "merge conflicts outside .github/workflows: ${remaining[*]}"
   fi
-done < <(find .github/workflows -maxdepth 1 -type f -print0 2>/dev/null)
+
+  # Strip every workflow that is not ours.
+  while IFS= read -r -d '' wf; do
+    if ! grep -qxF "$(basename "$wf")" .rafflabs/workflows.allow; then
+      git rm -q -f -- "$wf"
+    fi
+  done < <(find .github/workflows -maxdepth 1 -type f -print0 2>/dev/null)
+fi
 
 echo "$TAG" > .rafflabs/upstream-version
 git add .rafflabs/upstream-version
 git commit -q -m "Merge upstream release $TAG" -m "Upstream commit: $new_sha
 Previous: $PREV
-Stripped upstream workflows: $stripped"
+Upstream branch update: $upstream_update"
 
 # Final safety check before pushing.
-extra=$(find .github/workflows -maxdepth 1 -type f -exec basename {} \; | grep -vxF -f .rafflabs/workflows.allow || true)
-[ -z "$extra" ] || die "non-allowlisted workflows still present: $extra"
+workflow_paths=$(git ls-tree -r --name-only HEAD -- .github/workflows)
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  grep -qxF "${path#.github/workflows/}" .rafflabs/workflows.allow \
+    || die "non-allowlisted workflow still present: $path"
+done <<< "$workflow_paths"
 
 git push -q origin "sync/$TAG"
 sync_sha=$(git rev-parse HEAD)
 out sha "$sync_sha"
 
-pr_url=$(gh pr create --base master --head "sync/$TAG" --title "Upstream $TAG" --body "Automated merge of upstream release [$TAG](https://github.com/$UPSTREAM_REPO/releases/tag/$TAG) (published $published_at).
+rafflabs_version="$TAG+r.1"
+pr_url=$(gh pr create --base master --head "sync/$TAG" --title "Paperclip $rafflabs_version" --body "RaffLabs release candidate: \`$rafflabs_version\`.
+
+Upstream release: [$TAG](https://github.com/$UPSTREAM_REPO/releases/tag/$TAG) (published $published_at).
 
 - Previous: \`$PREV\`
 - Upstream commit: \`$new_sha\`
-- Upstream workflows stripped: $stripped
+- Upstream branch update: $upstream_update
+- Candidate workflows restricted to the fork allowlist.
 
 Public scan results will be posted below. The private review decides whether this merges.")
 out pr "${pr_url##*/}"
