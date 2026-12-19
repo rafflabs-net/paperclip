@@ -63,33 +63,55 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: candidate
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .rafflabs
+          path: scan-tools
+          persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
+          path: candidate
           persist-credentials: false
       - name: Fetch release commits (private refs, no tags)
+        env:
+          TAG: ${{ inputs.tag }}
+          PREVIOUS_TAG: ${{ inputs.previous_tag }}
+          CANDIDATE_SHA: ${{ inputs.ref }}
         run: |
+          [[ "$TAG" =~ ^v[0-9]{4}\.[0-9]+\.[0-9]+$ && "$PREVIOUS_TAG" =~ ^v[0-9]{4}\.[0-9]+\.[0-9]+$ ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$CANDIDATE_SHA" ]]
           git fetch --no-tags -q "$UPSTREAM_URL" \
-            "+refs/tags/${{ inputs.tag }}:refs/rafflabs/upstream/new" \
-            "+refs/tags/${{ inputs.previous_tag }}:refs/rafflabs/upstream/prev"
-          mkdir -p checks
-          echo "PREV_SHA=$(git rev-parse 'refs/rafflabs/upstream/prev^{commit}')" >> "$GITHUB_ENV"
-          echo "NEW_SHA=$(git rev-parse 'refs/rafflabs/upstream/new^{commit}')" >> "$GITHUB_ENV"
+            "+refs/tags/$TAG:refs/rafflabs/upstream/new" \
+            "+refs/tags/$PREVIOUS_TAG:refs/rafflabs/upstream/prev"
+          mkdir -p "$RUNNER_TEMP/scan-checks"
+          previous=$(git rev-parse 'refs/rafflabs/upstream/prev^{commit}')
+          release=$(git rev-parse 'refs/rafflabs/upstream/new^{commit}')
+          git merge-base --is-ancestor "$release" "$CANDIDATE_SHA"
+          echo "PREV_SHA=$previous" >> "$GITHUB_ENV"
+          echo "NEW_SHA=$release" >> "$GITHUB_ENV"
 
       - name: Agent surface (risky changes in the upstream diff)
         continue-on-error: true
         run: |
-          python3 .rafflabs/ci/agent_surface.py "$PREV_SHA" "$NEW_SHA" > checks/agent_surface.raw.json
+          python3 ../scan-tools/.rafflabs/ci/agent_surface.py "$PREV_SHA" "$NEW_SHA" > "$RUNNER_TEMP/agent_surface.raw.json"
           python3 - <<'EOF'
-          import json
-          d = json.load(open("checks/agent_surface.raw.json"))
+          import json, os
+          checks = os.path.join(os.environ['RUNNER_TEMP'], 'scan-checks')
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "agent_surface.raw.json")))
           hi = sum(f["severity"] == "high" for f in d["flags"]); md = sum(f["severity"] == "medium" for f in d["flags"])
           d["summary"] = f"{hi} high, {md} medium flags; {d['counts'].get('files_changed', 0)} files changed, {d['counts'].get('agent_files_changed', 0)} agent-instruction files"
-          json.dump(d, open("checks/agent_surface.json", "w"), indent=2)
+          for flag in d["flags"]:
+              flag.pop("detail", None)
+          json.dump(d, open(os.path.join(checks, "agent_surface.json"), "w"), indent=2)
           EOF
-          rm checks/agent_surface.raw.json
+          rm "$RUNNER_TEMP/agent_surface.raw.json"
 
       - name: Known vulnerabilities (OSV, new vs previous release)
         continue-on-error: true
@@ -99,15 +121,20 @@ jobs:
           gh release download --repo google/osv-scanner --pattern 'osv-scanner_linux_amd64' -O osv-scanner
           chmod +x osv-scanner
           mkdir -p /tmp/prev && git show "$PREV_SHA:pnpm-lock.yaml" > /tmp/prev/pnpm-lock.yaml
-          ./osv-scanner scan source -L pnpm-lock.yaml --format json > /tmp/osv-new.json || true
-          ./osv-scanner scan source -L /tmp/prev/pnpm-lock.yaml --format json > /tmp/osv-prev.json || true
+          ./osv-scanner scan source -L pnpm-lock.yaml --format json > /tmp/osv-new.json || [ "$?" -eq 1 ]
+          ./osv-scanner scan source -L /tmp/prev/pnpm-lock.yaml --format json > /tmp/osv-prev.json || [ "$?" -eq 1 ]
           python3 - <<'EOF'
-          import json
+          import json, os
+          checks = os.path.join(os.environ['RUNNER_TEMP'], 'scan-checks')
           def groups(p):
               out = {}
-              try: d = json.load(open(p))
-              except Exception: return None
-              for r in d.get("results", []):
+              try:
+                  results = json.load(open(p))["results"]
+              except (OSError, KeyError, TypeError, ValueError):
+                  return None
+              if not isinstance(results, list):
+                  return None
+              for r in results:
                   for pkg in r.get("packages", []):
                       for g in pkg.get("groups", []):
                           try: sev = float(g.get("max_severity") or 0)
@@ -115,16 +142,16 @@ jobs:
                           out[tuple(sorted(g["ids"]))] = sev
               return out
           new, prev = groups("/tmp/osv-new.json"), groups("/tmp/osv-prev.json")
-          if new is None:
-              res = {"status": "fail", "summary": "osv-scanner produced no output"}
+          if new is None or prev is None:
+              res = {"status": "fail", "summary": "OSV-Scanner evidence is missing for the candidate or baseline"}
           else:
-              added = {k: v for k, v in new.items() if k not in (prev or {})}
+              added = {k: v for k, v in new.items() if k not in prev}
               crit = sum(v >= 9 for v in added.values()); high = sum(7 <= v < 9 for v in added.values())
               res = {"status": "warn" if crit or high else "pass", "new_critical": crit, "new_high": high,
                      "total": len(new), "new_total": len(added),
                      "new_ids": [" / ".join(k) for k in added][:50],
                      "summary": f"{len(new)} known vulns total, {len(added)} new ({crit} critical, {high} high)"}
-          json.dump(res, open("checks/osv.json", "w"), indent=2)
+          json.dump(res, open(os.path.join(checks, "osv.json"), "w"), indent=2)
           EOF
 
       - name: Snyk (lockfile only, never executes package managers)
@@ -132,10 +159,11 @@ jobs:
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: |
-          if [ -z "$SNYK_TOKEN" ]; then echo '{"status": "skipped", "summary": "no SNYK_TOKEN"}' > checks/snyk.json; exit 0; fi
+          if [ -z "$SNYK_TOKEN" ]; then echo '{"status": "skipped", "summary": "no SNYK_TOKEN"}' > "$RUNNER_TEMP/scan-checks/snyk.json"; exit 0; fi
           npx -y snyk@latest test --file=pnpm-lock.yaml --json-file-output=/tmp/snyk.json > /dev/null || true
           python3 - <<'EOF'
-          import json
+          import json, os
+          checks = os.path.join(os.environ['RUNNER_TEMP'], 'scan-checks')
           try:
               d = json.load(open("/tmp/snyk.json"))
               v = {x["id"]: x.get("severity") for x in d.get("vulnerabilities", [])}
@@ -144,52 +172,43 @@ jobs:
                      "summary": f"{len(v)} issues ({c} critical, {h} high) — totals, see OSV for new-vs-previous"}
           except Exception as e:
               res = {"status": "fail", "summary": f"snyk failed: {e}"}
-          json.dump(res, open("checks/snyk.json", "w"), indent=2)
+          json.dump(res, open(os.path.join(checks, "snyk.json"), "w"), indent=2)
           EOF
 
       - name: Secrets in the new commits (TruffleHog)
         continue-on-error: true
         run: |
-          docker run --rm -v "$PWD:/repo" trufflesecurity/trufflehog:latest \
-            git file:///repo --since-commit "$PREV_SHA" --branch "$NEW_SHA" --json --no-update > /tmp/th.json 2>/dev/null || true
-          python3 - <<'EOF'
-          import json
-          ver = unv = 0; dets = set()
-          for line in open("/tmp/th.json"):
-              try: r = json.loads(line)
-              except Exception: continue
-              if "DetectorName" not in r: continue
-              dets.add(r["DetectorName"])
-              if r.get("Verified"): ver += 1
-              else: unv += 1
-          st = "fail" if ver else ("warn" if unv else "pass")
-          json.dump({"status": st, "verified": ver, "unverified": unv, "detectors": sorted(dets),
-                     "summary": f"{ver} verified, {unv} unverified secrets in new commits"},
-                    open("checks/secrets.json", "w"), indent=2)
-          EOF
+          raw=$(mktemp "$RUNNER_TEMP/trufflehog.XXXXXX")
+          trap 'rm -f "$raw"' EXIT
+          if docker run --rm -v "$PWD:/repo:ro" trufflesecurity/trufflehog:3.100.2 \
+            git file:///repo --since-commit "$PREV_SHA" --branch "$(git rev-parse HEAD)" --json \
+            --no-update --no-ignore-tag --fail-on-scan-errors > "$raw" 2>/dev/null; then
+            python3 ../scan-tools/.rafflabs/ci/scan-evidence.py trufflehog "$raw" "$RUNNER_TEMP/scan-checks/secrets.json"
+          else
+            echo '{"status":"fail","summary":"TruffleHog failed to complete"}' > "$RUNNER_TEMP/scan-checks/secrets.json"
+            exit 1
+          fi
 
       - name: SAST (Semgrep CE, findings new since previous release)
         continue-on-error: true
         run: |
+          raw=$(mktemp "$RUNNER_TEMP/semgrep.XXXXXX")
+          trap 'rm -f "$raw"' EXIT
           python3 -m pip install --quiet --user semgrep
-          ~/.local/bin/semgrep scan --config p/default --metrics off --baseline-commit "$PREV_SHA" \
-            --json --output /tmp/semgrep.json --timeout 30 . || true
-          python3 - <<'EOF'
-          import json
-          try:
-              r = json.load(open("/tmp/semgrep.json")).get("results", [])
-              e = sum(x["extra"]["severity"] == "ERROR" for x in r); w = sum(x["extra"]["severity"] == "WARNING" for x in r)
-              res = {"status": "warn" if e else "pass", "new_errors": e, "new_warnings": w,
-                     "top": [f"{x['check_id']} {x['path']}:{x['start']['line']}" for x in r if x["extra"]["severity"] == "ERROR"][:30],
-                     "summary": f"{e} new errors, {w} new warnings"}
-          except Exception as ex:
-              res = {"status": "fail", "summary": f"semgrep failed: {ex}"}
-          json.dump(res, open("checks/semgrep.json", "w"), indent=2)
-          EOF
+          if ~/.local/bin/semgrep scan --config p/default --metrics off --disable-nosem \
+            --baseline-commit "$PREV_SHA" --json --output "$raw" --timeout 30 . >/dev/null 2>&1; then
+            python3 ../scan-tools/.rafflabs/ci/scan-evidence.py semgrep "$raw" "$RUNNER_TEMP/scan-checks/semgrep.json"
+          else
+            echo '{"status":"fail","summary":"Semgrep failed to complete"}' > "$RUNNER_TEMP/scan-checks/semgrep.json"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
-        with: { name: "check-scan-${{ inputs.tag }}", path: checks/, retention-days: 30 }
+        with:
+          name: "check-scan-${{ inputs.tag }}"
+          path: ${{ runner.temp }}/scan-checks/
+          retention-days: 30
 
   report:
     needs: [build, scan]
@@ -203,7 +222,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.workflow_sha }}
           sparse-checkout: .rafflabs
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -227,7 +246,9 @@ jobs:
         if: inputs.pr != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
         run: |
-          gh pr comment "${{ inputs.pr }}" --repo "$GITHUB_REPOSITORY" --body-file out/summary.md
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file out/summary.md
           gh label create scans-done --repo "$GITHUB_REPOSITORY" --color 0e8a16 2>/dev/null || true
-          gh pr edit "${{ inputs.pr }}" --repo "$GITHUB_REPOSITORY" --add-label scans-done
+          gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label scans-done
