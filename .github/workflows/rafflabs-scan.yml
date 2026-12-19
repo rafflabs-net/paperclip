@@ -237,6 +237,8 @@ jobs:
           PUBLISHED_AT: ${{ inputs.published_at }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          [[ "$TAG" =~ ^v[0-9]{4}\.[0-9]+\.[0-9]+$ && "$PREVIOUS_TAG" =~ ^v[0-9]{4}\.[0-9]+\.[0-9]+$ ]]
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
           mkdir -p out
           python3 .rafflabs/ci/summarize.py checks out/gates.json > out/summary.md
           cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
