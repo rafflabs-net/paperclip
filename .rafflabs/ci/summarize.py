@@ -4,19 +4,24 @@
 Usage: summarize.py CHECKS_DIR OUT_GATES_JSON  (env: TAG, PREVIOUS_TAG, COMMIT, PUBLISHED_AT, RUN_URL)
 Each CHECKS_DIR/<name>.json is {"status": "pass|warn|fail|skipped", ...}.
 """
-import glob
 import json
 import os
 import sys
+from pathlib import Path
 
-checks_dir, out_path = sys.argv[1], sys.argv[2]
+checks_dir, out_path = map(Path, sys.argv[1:])
+tag = os.environ["TAG"]
 checks = {}
-for path in sorted(glob.glob(os.path.join(checks_dir, "**", "*.json"), recursive=True)):
-    name = os.path.splitext(os.path.basename(path))[0]
+for name in ("build", "agent_surface", "osv", "semgrep", "secrets", "snyk"):
+    job = "build" if name == "build" else "scan"
+    path = checks_dir / f"check-{job}-{tag}" / f"{name}.json"
     try:
-        checks[name] = json.load(open(path))
-    except Exception as e:
-        checks[name] = {"status": "fail", "summary": f"unreadable result: {e}"}
+        result = json.loads(path.read_text())
+        if result.get("status") not in {"pass", "warn", "fail", "skipped"}:
+            raise ValueError
+        checks[name] = result
+    except (AttributeError, OSError, ValueError):
+        checks[name] = {"status": "fail", "summary": "missing or invalid scanner evidence"}
 
 gates = {
     "tag": os.environ.get("TAG"),
